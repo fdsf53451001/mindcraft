@@ -216,7 +216,13 @@ export function createMindServer(host_public = false, port = 8080) {
 
         socket.on('restart-agent', (agentName) => {
             console.log(`Restarting agent: ${agentName}`);
-            agent_connections[agentName].socket.emit('restart-agent');
+            // The UI can send this before the agent process has connected its socket
+            const socket = agent_connections[agentName]?.socket;
+            if (!socket) {
+                console.warn(`Agent ${agentName} is not connected yet; ignoring restart.`);
+                return;
+            }
+            socket.emit('restart-agent');
         });
 
         socket.on('stop-agent', (agentName) => {

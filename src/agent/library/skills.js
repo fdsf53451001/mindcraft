@@ -465,8 +465,16 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
                 // collect only source blocks
                 return block.metadata === 0;
             }
-            
-            return movements.safeToBreak(block) || unsafeBlocks.includes(block.name);
+            if (unsafeBlocks.includes(block.name)) return true;
+            // safeToBreak only looks above and to the sides; skip anything with liquid anywhere in
+            // the surrounding 3x3x3, so digging can't open a path for water to flood the bot's hole
+            for (let dx = -1; dx <= 1; dx++)
+                for (let dy = -1; dy <= 1; dy++)
+                    for (let dz = -1; dz <= 1; dz++) {
+                        const name = bot.blockAt(block.position.offset(dx, dy, dz))?.name;
+                        if (name === 'water' || name === 'lava' || name === 'bubble_column') return false;
+                    }
+            return movements.safeToBreak(block);
         }, 64, 1);
 
         if (blocks.length === 0) {

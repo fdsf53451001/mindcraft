@@ -1,3 +1,4 @@
+import dns from 'dns';
 import minecraftData from 'minecraft-data';
 import settings from '../agent/settings.js';
 import { createBot } from 'mineflayer';
@@ -52,6 +53,11 @@ export const WOOL_COLORS = [
 ]
 
 
+// Keep public DNS servers as a fallback: if the system's DNS server doesn't answer, the SRV
+// lookup fails silently and the bot connects to the hostname's default port (e.g. Aternos's
+// "connect to host:port" placeholder) instead of the real server.
+dns.setServers([...new Set([...dns.getServers(), '1.1.1.1', '8.8.8.8'])]);
+
 export function initBot(username) {
     const options = {
         username: username,
@@ -61,41 +67,57 @@ export function initBot(username) {
         version: mc_version,
         checkTimeoutInterval: 60000,  // 60s keep-alive check (default 30s) — reduces disconnects on slow servers
     }
+    if (settings.auth === 'microsoft') {
+        // The default Nintendo Switch title fails sign-in for some accounts; use the Java launcher title instead
+        options.authTitle = '00000000402b5328';
+        options.deviceType = 'Win32';
+        options.flow = 'live';
+    }
     if (!mc_version || mc_version === "auto") {
         delete options.version;
     }
 
     const bot = createBot(options);
 
-    // Throttle position packets to avoid kicks on Paper/Spigot servers
-    // Paper enforces stricter packet rate limits than vanilla, causing ECONNRESET
-    // when mineflayer sends position updates faster than 50ms apart
-    let lastPositionUpdate = 0;
-    let pendingPositionPacket = null;
-    const POSITION_THROTTLE_MS = 50;
+    // Guard movement packets. mineflayer already sends at most one per physics tick
+    // (and a tick_end after it on 1.21.2+), so they are not delayed here: a delayed
+    // packet can land in the same tick as the next one, and 1.21.2+ servers kick a
+    // second position-bearing packet before tick_end with invalid_player_movement.
+    let movedThisTick = false;
     const originalWrite = bot._client.write.bind(bot._client);
     bot._client.write = function(name, data) {
-        if (name === 'position' || name === 'position_look' || name === 'look') {
-            const now = Date.now();
-            if (now - lastPositionUpdate < POSITION_THROTTLE_MS) {
-                // Queue this packet so the last position update is never lost
-                if (!pendingPositionPacket) {
-                    pendingPositionPacket = setTimeout(() => {
-                        pendingPositionPacket = null;
-                        lastPositionUpdate = Date.now();
-                        originalWrite(name, data);
-                    }, POSITION_THROTTLE_MS - (now - lastPositionUpdate));
-                }
+        if (name === 'tick_end') {
+            movedThisTick = false;
+        } else if (name === 'position' || name === 'position_look' || name === 'look') {
+            // A NaN/Infinity coordinate or angle also gets the bot kicked, so drop the packet instead
+            const bad = ['x', 'y', 'z', 'yaw', 'pitch'].filter(k => k in data && !Number.isFinite(data[k]));
+            if (bad.length > 0) {
+                console.warn(`[mcdata] Dropped ${name} packet with invalid ${bad.join(',')}:`, JSON.stringify(data, (k, v) => (typeof v === 'number' && !Number.isFinite(v)) ? String(v) : v));
                 return;
             }
-            lastPositionUpdate = now;
-            if (pendingPositionPacket) {
-                clearTimeout(pendingPositionPacket);
-                pendingPositionPacket = null;
-            }
+            // Close the tick first if this would be the second movement packet in it
+            // (checked here rather than once, since auto-version only knows the version after connecting)
+            if (movedThisTick && bot.supportFeature('sendsClientTickEndPacket')) originalWrite('tick_end', {});
+            movedThisTick = true;
         }
         return originalWrite(name, data);
     };
+
+    // Whisper with /msg instead of mineflayer's /tell. On servers where /tell is only a redirect to
+    // /msg, minecraft-protocol can't find /tell's message argument to sign, sends it unsigned, and
+    // the server drops it ("Chat disabled due to missing profile public key").
+    // (bot.whisper only exists once the chat plugin has loaded, so replace it on login)
+    bot.once('login', () => {
+        bot.whisper = function(username, message) {
+            const header = `/msg ${username} `;
+            const limit = 256 - header.length;
+            for (const line of String(message).split('\n')) {
+                for (let i = 0; i < line.length; i += limit) {
+                    bot.chat(header + line.substring(i, i + limit));
+                }
+            }
+        };
+    });
 
     // Suppress PartialReadError for non-critical packets
     // Paper servers sometimes send packets that node-minecraft-protocol

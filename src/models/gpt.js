@@ -41,7 +41,7 @@ export class GPT {
                 const pack = {
                     model: model,
                     messages,
-                    stop: stop_seq,
+                    stop: [stop_seq], // array form; some OpenAI-compatible proxies reject a bare string
                     ...(this.params || {})
                 };
                 if (model.includes('o1') || model.includes('o3') || model.includes('5')) {

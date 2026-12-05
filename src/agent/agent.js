@@ -418,6 +418,7 @@ export class Agent {
             for (let username of settings.only_chat_with) {
                 this.bot.whisper(username, message);
             }
+            sendOutputToServer(this.name, message);
         }
         else {
             if (settings.speak) {
@@ -530,7 +531,12 @@ export class Agent {
 
     cleanKill(msg='Killing agent process...', code=1) {
         this.history.add('system', msg);
-        this.bot.chat(code > 1 ? 'Restarting.': 'Exiting.');
+        const exitMsg = code > 1 ? 'Restarting.' : 'Exiting.';
+        if (settings.only_chat_with.length > 0) {
+            for (let username of settings.only_chat_with) this.bot.whisper(username, exitMsg);
+        } else {
+            this.bot.chat(exitMsg);
+        }
         this.history.save();
         process.exit(code);
     }

@@ -64,7 +64,10 @@ export function parseKickReason(reason) {
     let fallback = raw;
     try {
         const obj = typeof reason === 'string' ? JSON.parse(reason) : reason;
-        fallback = obj.translate || obj.text || (obj.value?.translate) || raw;
+        // NBT-form reasons (1.20.3+) wrap each field as { type, value }
+        const pick = (v) => (v && typeof v === 'object' && 'value' in v) ? v.value : v;
+        fallback = obj.translate || obj.text || pick(obj.value?.translate) || pick(obj.value?.text) || raw;
+        if (typeof fallback !== 'string') fallback = raw;
     } catch (_) {}
     
     return { type: 'other', msg: `Disconnected: ${fallback}`, isFatal: true };
