@@ -50,14 +50,29 @@ export class Decider {
         return `Subgoal set: ${count} ${item}. Plan: ${describePlan(steps)}. The executor will work on it and report back when done or stuck.`;
     }
     clearSubgoal() { this.subgoal = null; }
-    getJson() { return this.subgoal ? { item: this.subgoal.item, count: this.subgoal.count } : null; }
-    loadJson(json) { if (json?.item) this.subgoal = { item: json.item, count: json.count, steps: 0, best: Infinity, since_progress: 0, recent: [] }; }
+    getJson() {
+        return { item: this.subgoal?.item, count: this.subgoal?.count, last_bed_time: this.last_bed_time || 0 };
+    }
+    loadJson(json) {
+        if (json?.item) this.subgoal = { item: json.item, count: json.count, steps: 0, best: Infinity, since_progress: 0, recent: [] };
+        this.last_bed_time = json?.last_bed_time || 0; // survive restarts, or the bot goes straight back to bed
+    }
 
     // Returns { command } to run without the LLM, or { tier } to fall through to the LLM.
     async decide(history) {
         this._updateBlocked();
         const last = history[history.length - 1];
-        if (!last || last.role === 'user') return this._toLLM(null); // players always get the LLM
+        if (!last) return this._toLLM(null);
+        if (last.role === 'user') { // players always get the LLM
+            // a new player instruction overrides the old subgoal; otherwise the executor would resume it
+            // right after the LLM's first step (seen in game: "come to me and sleep here" mid-subgoal)
+            if (this.subgoal) {
+                const sg = this.subgoal;
+                this.subgoal = null;
+                this.agent.history.add('system', `(Executor subgoal ${sg.count} ${sg.item} was cancelled because a player spoke. Set it again with !subgoal if it is still wanted.)`);
+            }
+            return this._toLLM(null);
+        }
         const bot = this.agent.bot;
 
         // ---- subgoal bookkeeping, all decided by code ----
@@ -149,6 +164,7 @@ export class Decider {
         this.consecutive++;
         this.last_choice = next.choice;
         this.stats.jev_actions++;
+        if (still.key === 'go_to_bed') this.last_bed_time = Date.now();
         if (this.subgoal) {
             this.subgoal.steps++;
             this.subgoal.since_progress++;
@@ -213,8 +229,11 @@ export class Decider {
         const t = bot.time?.timeOfDay ?? 0;
         const night = t >= 12542 && t < 23460;
 
+        // on multiplayer servers sleeping only skips the night if enough players sleep: the bot gets into
+        // bed, wakes up, and it is still night. Don't keep offering it (seen in game right after a restart).
         const bed = this._nearestBedDistance();
-        if (night && bed !== null)
+        const slept_recently = Date.now() - (this.last_bed_time || 0) < 120000;
+        if (night && bed !== null && !slept_recently)
             add('go_to_bed', '!goToBed', 'walk to the bed and sleep', `bed is ${bed} blocks away; ends the night so phantoms and night mobs stop spawning`);
 
         // while working on a subgoal only offer food when it matters (<=6: no regen/sprint); a near-tie

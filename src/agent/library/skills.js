@@ -1575,6 +1575,13 @@ export async function goToBed(bot) {
     log(bot, `You are in bed.`);
     bot.modes.pause('unstuck');
     while (bot.isSleeping) {
+        // on multiplayer servers the night only passes when enough players sleep, so this can last
+        // until morning; honour interrupts (new orders) instead of blocking until the watchdog kills us
+        if (bot.interrupt_code) {
+            try { await bot.wake(); } catch (e) { /* already awake */ }
+            log(bot, `Got out of bed (interrupted).`);
+            return false;
+        }
         await new Promise(resolve => setTimeout(resolve, 500));
     }
     log(bot, `You have woken up.`);
