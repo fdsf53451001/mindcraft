@@ -328,8 +328,9 @@ export class Agent {
             if (checkInterrupt()) break;
             let history = this.history.getHistory();
             // System One first: Jev may pick a concrete command, skipping the LLM call
-            let decision = this.decider ? await this.decider.decide(history, source) : null;
+            let decision = this.decider ? await this.decider.decide(history) : null;
             const by_jev = !!decision?.command;
+            if (!by_jev && this.decider) history = this.history.getHistory(); // include any executor report it added
             let res = by_jev ? decision.command : await this.prompter.promptConvo(history, decision?.tier);
 
             console.log(`${this.name} full response to ${source}: ""${res}""`);

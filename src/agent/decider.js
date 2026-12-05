@@ -1,110 +1,190 @@
-// "System One" decision layer using TypeSafe Jev (via an OpenAI-style gateway such as magpie, POST {url}/systemone).
+// Jev executor: "code computes, Jev picks" (TypeSafe Jev System One model via an OpenAI-style gateway,
+// POST {url}/systemone). Design follows reports/JEV 動作執行器設計.md (P0 items):
+//  - Candidate actions are generated and masked by code: only commands that can run now are offered
+//    (survival actions + the executable steps of the current subgoal's recipe plan).
+//  - Every option carries code-computed predicted outcomes (distance, what it produces, what is left).
+//  - Subgoal completion, progress and loops are judged by code (inventory counts, remaining-work metric),
+//    never by Jev (papers: Jev's progress judgements are near chance and it never chooses to abandon).
+//  - Abstention is a companion yes/no "does any option fit?", not an "ask_planner" option.
+//  - State is rebuilt before each call and the chosen action is re-validated before it runs.
+// The LLM plans: it sets !subgoal(item, count) and handles players, failures and anything open-ended.
 //
-// Before each LLM turn, code builds a short list of concrete candidate actions that make sense right now
-// (go to bed, eat, flee, repeat the last successful gather, ...) plus "ask_planner". Jev picks one in a
-// single forward pass (~1-2s, no text generation). If it is confident and didn't pick ask_planner, the
-// command runs directly and the LLM is not called at all. The same request also asks whether the step
-// needs careful reasoning, which the prompter uses to choose the fast or the smart LLM.
-//
-// Profile config (all optional except url/model):
-//   "decision_model": { "url": "http://host:port/v1", "model": "commandcode-plan/typesafe/jev",
-//                       "min_probability": 0.7, "min_confidence": 0.5, "max_consecutive": 3, "timeout_ms": 8000 }
-// Acceptance: the chosen option's probability >= min_probability AND Jev's confidence >= min_confidence.
-// Jev doesn't know Minecraft rules on its own, so option descriptions spell out the consequences
-// (tested: "eat" lost to "repeat mining" 0.06 vs 0.94 at hunger 6 until the description explained low hunger).
+// Profile config: "decision_model": { "url": "http://host:port/v1", "model": "commandcode-plan/typesafe/jev",
+//   "min_probability": 0.67, "uncertain_probability": 0.8, "max_consecutive": 3,
+//   "max_subgoal_steps": 25, "no_progress_limit": 4, "timeout_ms": 8000 }
 import { getKey } from '../utils/keys.js';
 import * as world from './library/world.js';
 import * as mc from '../utils/mcdata.js';
-
-const REPEATABLE = ['!collectBlocks', '!smeltItem', '!craftRecipe', '!searchForBlock'];
+import { planSubgoal, executableOptions, remainingWork, inventoryCounts, canon, describePlan } from './library/subgoal_plan.js';
 
 export class Decider {
     constructor(agent, config) {
         this.agent = agent;
         this.url = config.url.replace(/\/+$/, '') + '/systemone';
         this.model = config.model;
-        this.min_probability = config.min_probability ?? 0.7;
-        this.min_confidence = config.min_confidence ?? 0.5;
-        this.max_consecutive = config.max_consecutive ?? 3;
+        this.min_probability = config.min_probability ?? 0.67;           // vendor starting point for Choice
+        this.uncertain_probability = config.uncertain_probability ?? 0.8; // stricter when any_fits is in 0.3-0.7
+        this.max_consecutive = config.max_consecutive ?? 3;              // without a subgoal
+        this.max_subgoal_steps = config.max_subgoal_steps ?? 25;         // hard cap per subgoal
+        this.no_progress_limit = config.no_progress_limit ?? 4;          // Jev actions without progress -> LLM
         this.timeout_ms = config.timeout_ms ?? 8000;
         this.api_key = getKey(config.api_key_name || 'OPENAI_API_KEY');
-        this.consecutive = 0;     // decisions made by Jev in a row without the LLM
-        this.blocked = {};        // option key -> decisions left to stay blocked (after it failed)
+        this.consecutive = 0;
+        this.blocked = {};        // option key -> decisions left blocked
         this.last_choice = null;
-        this.stats = { jev_actions: 0, to_llm: 0, errors: 0 };
+        this.subgoal = null;      // { item, count, steps, best, since_progress, recent: [command...] }
+        this.stats = { jev_actions: 0, to_llm: 0, errors: 0, subgoals_done: 0, escalations: 0 };
     }
 
-    // Returns { command } to run without the LLM, or { tier: 'fast'|'smart'|null } to fall through to the LLM.
-    async decide(history, source) {
-        const self_prompt = source === 'system' || source === this.agent.name;
-        this._updateBlocked();
-        if (!self_prompt) return this._toLLM(null);              // players always get the LLM
-        if (this.consecutive >= this.max_consecutive) return this._toLLM('smart'); // let the planner re-check
+    // ---- subgoal API (used by !subgoal / !stop and persisted in memory.json) ----
+    setSubgoal(item, count) {
+        item = canon(item);
+        if (mc.getItemId(item) == null) return `Unknown item "${item}".`;
+        const have = inventoryCounts(this.agent.bot)[item] || 0;
+        if (have >= count) return `Already have ${have} ${item}; subgoal not needed.`;
+        const steps = planSubgoal(this.agent.bot, item, count);
+        if (steps.some(s => s.type === 'unobtainable'))
+            return `Cannot plan ${item}: ${describePlan(steps)}. Handle it yourself.`;
+        this.subgoal = { item, count, steps: 0, best: Infinity, since_progress: 0, recent: [] };
+        this.consecutive = 0;
+        return `Subgoal set: ${count} ${item}. Plan: ${describePlan(steps)}. The executor will work on it and report back when done or stuck.`;
+    }
+    clearSubgoal() { this.subgoal = null; }
+    getJson() { return this.subgoal ? { item: this.subgoal.item, count: this.subgoal.count } : null; }
+    loadJson(json) { if (json?.item) this.subgoal = { item: json.item, count: json.count, steps: 0, best: Infinity, since_progress: 0, recent: [] }; }
 
-        const options = this.buildOptions(history);
+    // Returns { command } to run without the LLM, or { tier } to fall through to the LLM.
+    async decide(history) {
+        this._updateBlocked();
+        const last = history[history.length - 1];
+        if (!last || last.role === 'user') return this._toLLM(null); // players always get the LLM
+        const bot = this.agent.bot;
+
+        // ---- subgoal bookkeeping, all decided by code ----
+        let subgoalOpts = [];
+        let plan = null;
+        if (this.subgoal) {
+            const sg = this.subgoal;
+            const have = inventoryCounts(bot)[sg.item] || 0;
+            if (have >= sg.count) {
+                this.subgoal = null;
+                this.stats.subgoals_done++;
+                return this._escalate(`Executor: subgoal complete, inventory has ${have} ${sg.item}. Decide the next step.`, 'smart');
+            }
+            plan = planSubgoal(bot, sg.item, sg.count);
+            const work = remainingWork(plan);
+            if (work < sg.best) { sg.best = work; sg.since_progress = 0; }
+            if (sg.since_progress >= this.no_progress_limit)
+                return this._escalateAndClear(`no progress after ${sg.since_progress} actions (last: ${sg.recent.slice(-3).join(', ')}). Remaining plan: ${describePlan(plan)}`);
+            if (sg.steps >= this.max_subgoal_steps)
+                return this._escalateAndClear(`step budget of ${this.max_subgoal_steps} used up. Remaining plan: ${describePlan(plan)}`);
+            this._guardLoops(sg);
+            subgoalOpts = executableOptions(bot, plan).filter(o => !this.blocked[o.key]);
+            if (subgoalOpts.length === 0) {
+                const blocked = Object.keys(this.blocked);
+                return this._escalateAndClear(`no step can run right now` +
+                    (blocked.length ? ` (blocked after failing or repeating without progress: ${blocked.join(', ')})` : '') +
+                    `. Remaining plan: ${describePlan(plan)}`);
+            }
+        } else if (this.consecutive >= this.max_consecutive) {
+            return this._toLLM('smart');
+        }
+
+        const options = {};
+        for (const o of [...this.survivalOptions(), ...subgoalOpts]) options[o.key] = o;
+        if (Object.keys(options).length === 0) return this._toLLM(null);
+
+        const criteria = {};
+        for (const key of shuffle(Object.keys(options))) criteria[key] = options[key].description; // order bias
         const questions = {
-            needs_reasoning: {
+            next: {
+                type: 'choice',
+                instructions: 'Pick the action that best advances the subgoal while keeping the bot alive. Survival needs come before task progress.',
+                criteria,
+            },
+            any_fits: {
                 type: 'noul',
-                instructions: 'Does choosing the next step need careful multi-step reasoning, e.g. a new or complex goal, a confusing situation, or recovering from a failure?',
+                instructions: 'Does at least one of the listed actions clearly fit the current situation?',
             },
         };
-        // survival options go in one multiple-choice question (Jev picks well between concrete options)
-        const survival = Object.keys(options).filter(k => k !== 'ask_planner' && k !== 'repeat_last');
-        if (survival.length > 0) {
-            const criteria = {};
-            for (const k of [...survival, 'ask_planner']) criteria[k] = options[k].description;
-            questions.next = {
-                type: 'choice',
-                instructions: 'You control a Minecraft bot. Which option is the best next step right now? Survival needs come before task progress.',
-                criteria,
-            };
-        }
-        // "keep going?" is asked as yes/no: as a choice vs ask_planner Jev sat at ~50/50, as a yes/no it
-        // separated cleanly (10/64 logs: 0.83, 64/64: 0.11)
-        if (options.repeat_last) {
-            questions.repeat = { type: 'noul', instructions: options.repeat_last.question };
-        }
 
         let answers;
         try {
-            answers = await this._request(this.buildState(history), questions);
+            answers = await this._request(this.buildState(history, plan), questions);
         } catch (e) {
             this.stats.errors++;
             console.warn('[jev] decision failed, using LLM:', e.message);
             return this._toLLM(null);
         }
 
-        const needs = answers.needs_reasoning?.noul;
-        const tier = typeof needs === 'number' ? (needs >= 0.5 ? 'smart' : 'fast') : null;
+        const fits = answers.any_fits?.noul ?? 0;
         const next = answers.next;
-        const opt_cfg = options[next?.choice];
         const prob = next?.probabilities?.[next?.choice] ?? 0;
-        const min_prob = opt_cfg?.min_probability ?? this.min_probability;
-        const min_conf = opt_cfg?.min_confidence ?? this.min_confidence;
-        if (next && next.choice !== 'ask_planner' && opt_cfg && prob >= min_prob && next.confidence >= min_conf) {
-            const opt = options[next.choice];
-            this.consecutive++;
-            this.last_choice = next.choice;
-            this.stats.jev_actions++;
-            console.log(`[jev] chose ${next.choice} (conf ${next.confidence}) -> ${opt.command}`, this.stats);
-            return { command: opt.command };
+        const needed = fits >= 0.7 ? this.min_probability : this.uncertain_probability;
+        if (fits < 0.3 || !next || !options[next.choice] || prob < needed) {
+            console.log(`[jev] abstain (any_fits ${fits}, ${next?.choice} p ${prob}) -> LLM`);
+            if (this.subgoal) {
+                // first time: let the LLM take one step but keep the subgoal; second time: give it up
+                this.subgoal.unsure = (this.subgoal.unsure || 0) + 1;
+                if (this.subgoal.unsure >= 2)
+                    return this._escalateAndClear(`executor unsure twice (best option ${next?.choice} p=${prob}, any_fits=${fits}). Remaining plan: ${describePlan(plan)}`);
+                this.stats.escalations++;
+                return this._escalate(`Executor is unsure about the next step for ${this.subgoal.count} ${this.subgoal.item} (options: ${Object.keys(options).join(', ')}). Take one step yourself; the executor resumes afterwards unless you !stop or set a new !subgoal.`, 'smart');
+            }
+            return this._toLLM(null);
         }
-        const repeat = answers.repeat?.noul;
-        if (options.repeat_last && typeof repeat === 'number' && repeat >= this.min_probability) {
-            this.consecutive++;
-            this.last_choice = 'repeat_last';
-            this.stats.jev_actions++;
-            console.log(`[jev] repeat (p ${repeat}) -> ${options.repeat_last.command}`, this.stats);
-            return { command: options.repeat_last.command };
+
+        // re-validate against fresh state right before acting (stale-state errors are invisible to Jev)
+        const fresh = [...this.survivalOptions(), ...(this.subgoal ? executableOptions(bot, planSubgoal(bot, this.subgoal.item, this.subgoal.count)) : [])];
+        const still = fresh.find(o => o.key === next.choice);
+        if (!still) {
+            console.log(`[jev] ${next.choice} no longer valid after re-check -> LLM`);
+            return this._toLLM(null);
         }
-        console.log(`[jev] -> LLM (${tier || 'default'} tier; choice ${next?.choice ?? 'n/a'} conf ${next?.confidence ?? 'n/a'})`);
-        return this._toLLM(tier);
+
+        this.consecutive++;
+        this.last_choice = next.choice;
+        this.stats.jev_actions++;
+        if (this.subgoal) {
+            this.subgoal.steps++;
+            this.subgoal.since_progress++;
+            this.subgoal.recent = [...this.subgoal.recent, still.command].slice(-6);
+        }
+        console.log(`[jev] ${next.choice} (p ${prob}, any_fits ${fits}) -> ${still.command}`, this.stats);
+        return { command: still.command };
     }
 
-    // call after a Jev-chosen command ran, so a failing choice isn't picked again right away
+    // after a Jev-chosen command ran: a failing choice is blocked for a while
     reportResult(failed) {
         if (failed && this.last_choice) this.blocked[this.last_choice] = 6;
         this.last_choice = null;
+    }
+
+    // same command 3+ times in the last 6 without progress -> mask it for 5 decisions
+    _guardLoops(sg) {
+        if (sg.since_progress < 2) return;
+        const counts = {};
+        for (const c of sg.recent) counts[c] = (counts[c] || 0) + 1;
+        for (const [cmd, n] of Object.entries(counts)) {
+            if (n < 3) continue;
+            const key = cmd.match(/^!(\w+)\("([^"]+)"/);
+            if (!key) continue;
+            const prefix = { collectBlocks: 'collect_', searchForBlock: 'find_', craftRecipe: 'craft_', smeltItem: 'smelt_' }[key[1]];
+            if (prefix) this.blocked[prefix + key[2]] = 5;
+        }
+    }
+
+    _escalateAndClear(reason) {
+        const sg = this.subgoal;
+        this.subgoal = null;
+        this.stats.escalations++;
+        return this._escalate(`Executor stopped working on ${sg.count} ${sg.item}: ${reason}. Decide how to proceed (you can set a new !subgoal).`, 'smart');
+    }
+
+    _escalate(message, tier) {
+        console.log('[jev] escalate:', message);
+        this.agent.history.add('system', message);
+        return this._toLLM(tier);
     }
 
     _toLLM(tier) {
@@ -119,30 +199,38 @@ export class Decider {
         }
     }
 
-    buildOptions(history) {
+    // survival actions, only when they apply; descriptions state concrete consequences
+    survivalOptions() {
         const bot = this.agent.bot;
-        const opts = {};
-        const add = (key, description, command, extra = {}) => {
-            if (!this.blocked[key]) opts[key] = { description, command, ...extra };
+        const opts = [];
+        const add = (key, command, does, predicted) => {
+            if (!this.blocked[key]) opts.push({ key, command, description: { does, predicted } });
         };
         const t = bot.time?.timeOfDay ?? 0;
         const night = t >= 12542 && t < 23460;
 
         const bed = this._nearestBedDistance();
         if (night && bed !== null)
-            add('go_to_bed', `Sleep in the bed ${bed} blocks away: ends the night, so phantoms and night mobs stop spawning`, '!goToBed');
+            add('go_to_bed', '!goToBed', 'walk to the bed and sleep', `bed is ${bed} blocks away; ends the night so phantoms and night mobs stop spawning`);
 
-        if (bot.food <= 14) {
+        // while working on a subgoal only offer food when it matters (<=6: no regen/sprint); a near-tie
+        // between "eat a bit" and "keep working" made Jev abstain and abandon the subgoal in testing
+        if (bot.food <= (this.subgoal ? 6 : 14)) {
             const foods = bot.registry?.foodsByName || {};
             const food = bot.inventory.items()
                 .filter(i => foods[i.name] && !['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish'].includes(i.name))
                 .sort((a, b) => (foods[b.name].foodPoints || 0) - (foods[a.name].foodPoints || 0))[0];
-            if (food) add('eat', `Eat ${food.name} now: hunger is ${bot.food}/20` + (bot.food <= 6 ? ', which is low (below 7 the bot cannot sprint and health stops regenerating)' : ''), `!consume("${food.name}")`);
+            if (food) {
+                const pts = foods[food.name].foodPoints || 0;
+                add('eat_food', `!consume("${food.name}")`, `eat ${food.name}`,
+                    `hunger ${bot.food} -> ${Math.min(20, bot.food + pts)}` + (bot.food <= 6 ? '; below 7 the bot cannot sprint and health does not regenerate' : ''));
+            }
         }
 
         const enemy = world.getNearestEntityWhere(bot, e => mc.isHostile(e), 12);
         if (enemy && bot.health <= 8)
-            add('flee', `Run away from the ${enemy.name} (health is ${Math.round(bot.health)}/20, one or two more hits could kill the bot)` + (enemy.name === 'phantom' ? '; phantoms fly and follow, so running rarely escapes them' : ''), '!moveAway(16)');
+            add('run_away', '!moveAway(16)', `run 16 blocks away from the ${enemy.name}`,
+                `health is ${Math.round(bot.health)}/20, one or two more hits could kill the bot` + (enemy.name === 'phantom' ? '; phantoms fly and follow, so running rarely escapes them' : ''));
 
         const pos = bot.entity.position;
         let roofed = false;
@@ -150,22 +238,8 @@ export class Decider {
             const b = bot.blockAt(pos.offset(0, i, 0));
             if (b && b.boundingBox !== 'empty') { roofed = true; break; }
         }
-        if (roofed && pos.y < 50)
-            add('go_to_surface', 'Climb/dig back up to the surface (bot is underground)', '!goToSurface');
-
-        const last = this._lastCommand(history);
-        // hard rule: never offer "keep working" while starving; Jev tends to favour task progress
-        if (last && last.succeeded && REPEATABLE.some(c => last.command.startsWith(c)) && !(bot.food <= 6 && opts.eat)) {
-            // tell Jev how far along the goal is; without it, it can't tell "keep going" from "done"
-            const item = last.command.match(/\(\s*["']([a-z_]+)["']/)?.[1];
-            const have = item ? bot.inventory.items().filter(i => i.name === item).reduce((n, i) => n + i.count, 0) : null;
-            const goal = this.agent.self_prompter.isActive() ? this.agent.self_prompter.prompt : null;
-            let question = `Is running the same command again (${last.command}) the right next step toward the goal?`;
-            if (item && have !== null) question += ` The inventory now has ${have} ${item}${goal ? `; the goal is "${goal}"` : ''}.`;
-            add('repeat_last', null, last.command, { question });
-        }
-
-        opts.ask_planner = { description: 'None of the other options fits; a full LLM planner must decide (new or multi-step goals, talking to players, anything unclear)' };
+        if (roofed && pos.y < 50 && !this.subgoal) // underground is normal while mining for a subgoal
+            add('climb_to_surface', '!goToSurface', 'climb/dig back up to the surface', `bot is underground at y=${Math.round(pos.y)}`);
         return opts;
     }
 
@@ -177,45 +251,33 @@ export class Decider {
         return Math.round(bot.entity.position.distanceTo(p));
     }
 
-    _lastCommand(history) {
-        for (let i = history.length - 1; i >= 0; i--) {
-            const m = history[i];
-            if (m.role === 'assistant' && /![a-zA-Z]+/.test(m.content)) {
-                const command = m.content.slice(m.content.indexOf('!')).trim();
-                const result = String(history[i + 1]?.content || '');
-                const succeeded = history[i + 1]?.role === 'system' &&
-                    !/fail|cannot|can't|not found|don't have|do not have|unable|error|no \S+ nearby|\[WARNING\]/i.test(result);
-                return { command, succeeded };
-            }
-        }
-        return null;
-    }
-
-    // compact state: Jev is billed per input token, so keep it short
-    buildState(history) {
+    // compact, deduplicated state with the subgoal first (evidence in the middle of long contexts is used least)
+    buildState(history, plan) {
         const bot = this.agent.bot;
         const p = bot.entity.position;
         const t = bot.time?.timeOfDay ?? 0;
-        const inv = {};
-        for (const it of bot.inventory.items()) inv[it.name] = (inv[it.name] || 0) + it.count;
         const hostiles = [];
         for (const e of Object.values(bot.entities || {})) {
             if (e !== bot.entity && mc.isHostile(e) && e.position.distanceTo(p) < 16)
                 hostiles.push(`${e.name} ${Math.round(e.position.distanceTo(p))}m`);
         }
-        const recent = history.slice(-6).map(m => `${m.role}: ${String(m.content).replace(/\s+/g, ' ').slice(0, 250)}`);
-        return {
-            goal: this.agent.self_prompter.isActive() || this.agent.self_prompter.isPaused?.() ? this.agent.self_prompter.prompt : null,
-            health: Math.round(bot.health), hunger: bot.food,
-            time: t >= 12542 && t < 23460 ? 'night' : 'day',
-            position: [Math.round(p.x), Math.round(p.y), Math.round(p.z)],
-            current_action: this.agent.isIdle() ? 'idle' : this.agent.actions.currentActionLabel,
-            nearby_hostiles: hostiles.slice(0, 5),
-            nearest_bed: (() => { const d = this._nearestBedDistance(); return d === null ? 'none within 32 blocks' : `${d} blocks away`; })(),
-            inventory: inv,
-            memory: this.agent.history.memory?.slice(0, 400) || '',
-            recent_conversation: recent,
-        };
+        const sg = this.subgoal;
+        const lines = [];
+        if (sg) {
+            const have = inventoryCounts(bot)[sg.item] || 0;
+            lines.push(`subgoal: ${sg.item} x${sg.count} (have ${have})`);
+            if (plan) lines.push(`remaining plan: ${describePlan(plan)}`);
+        } else {
+            lines.push('subgoal: none');
+        }
+        lines.push(`health ${Math.round(bot.health)}/20, hunger ${bot.food}/20`);
+        lines.push(`time: ${t >= 12542 && t < 23460 ? 'night' : 'day'}, position ${Math.round(p.x)},${Math.round(p.y)},${Math.round(p.z)}`);
+        lines.push(`nearby hostiles: ${hostiles.slice(0, 5).join(', ') || 'none'}`);
+        const inv = Object.entries(inventoryCounts(bot)).map(([k, v]) => `${k} ${v}`).join(', ');
+        lines.push(`inventory: ${inv || 'empty'}`);
+        const lastSys = history.slice().reverse().find(m => m.role === 'system');
+        if (lastSys) lines.push(`last result: ${String(lastSys.content).replace(/\s+/g, ' ').slice(0, 200)}`);
+        return lines.join('\n');
     }
 
     async _request(state, questions) {
@@ -236,4 +298,13 @@ export class Decider {
             clearTimeout(timer);
         }
     }
+}
+
+function shuffle(arr) {
+    const a = arr.slice();
+    for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
 }

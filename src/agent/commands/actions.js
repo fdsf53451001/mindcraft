@@ -58,10 +58,23 @@ export const actionsList = [
             agent.clearBotLogs();
             agent.actions.cancelResume();
             agent.bot.emit('idle');
+            agent.decider?.clearSubgoal();
             let msg = 'Agent stopped.';
             if (agent.self_prompter.isActive())
                 msg += ' Self-prompting still active.';
             return msg;
+        }
+    },
+    {
+        name: '!subgoal',
+        description: 'Hand a gathering/crafting/smelting target to the fast executor, e.g. !subgoal("iron_pickaxe", 1) or !subgoal("oak_log", 16). It works out the materials, tools and steps itself and reports back when the item is in your inventory or when it gets stuck. Use it for any "get/make N of item X" step instead of issuing each collect/craft yourself.',
+        params: {
+            'item_name': { type: 'ItemName', description: 'The item to end up with in the inventory.' },
+            'num': { type: 'int', description: 'How many of the item to have in total.', domain: [1, 2304] }
+        },
+        perform: function (agent, item_name, num) {
+            if (!agent.decider) return 'The executor is not enabled (no decision_model in the profile). Do the steps yourself.';
+            return agent.decider.setSubgoal(item_name, num);
         }
     },
     {
@@ -380,6 +393,7 @@ export const actionsList = [
         description: 'Call when you have accomplished your goal. It will stop self-prompting and the current action. ',
         perform: async function (agent) {
             agent.self_prompter.stop();
+            agent.decider?.clearSubgoal();
             return 'Self-prompting stopped.';
         }
     },

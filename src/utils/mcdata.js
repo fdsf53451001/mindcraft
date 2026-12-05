@@ -13,6 +13,13 @@ let mc_version = settings.minecraft_version;
 let mcdata = null;
 let Item = null;
 
+// load data tables without connecting (offline tests/tools); initBot does this on login
+export function initDataForVersion(version) {
+    mc_version = version;
+    mcdata = minecraftData(version);
+    Item = prismarine_items(version);
+}
+
 /**
  * @typedef {string} ItemName
  * @typedef {string} BlockName
@@ -503,6 +510,17 @@ export function getDetailedCraftingPlan(targetItem, count = 1, current_inventory
 
 function isBaseItem(item) {
     return loopingItems.has(item) || getItemCraftingRecipes(item) === null;
+}
+
+// true for items that are gathered/smelted rather than crafted (ores, ingots, coal, logs, ...)
+export function isBaseItemName(item) {
+    if (loopingItems.size === 0) initializeLoopingItems();
+    return isBaseItem(item);
+}
+
+export function getBlockHarvestToolIds(blockName) {
+    const block = mcdata?.blocksByName[blockName];
+    return block?.harvestTools ? Object.keys(block.harvestTools).map(Number) : null;
 }
 
 function craftItem(item, count, inventory, leftovers, crafted = { required: {}, steps: [], leftovers: {} }) {

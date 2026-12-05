@@ -88,7 +88,9 @@ export class History {
                 self_prompt: this.agent.self_prompter.isStopped() ? null : this.agent.self_prompter.prompt,
                 taskStart: this.agent.task.taskStartTime,
                 last_sender: this.agent.last_sender,
-                places: this.agent.memory_bank?.getJson() || {}
+                places: this.agent.memory_bank?.getJson() || {},
+                // !smeltItem restarts the process; keep the executor's subgoal across restarts
+                subgoal: this.agent.decider?.getJson() || null
             };
             writeFileSync(this.memory_fp, JSON.stringify(data, null, 2));
             console.log('Saved memory to:', this.memory_fp);
@@ -109,6 +111,7 @@ export class History {
             this.turns = data.turns || [];
             // saved places used to be lost on every restart
             if (data.places && this.agent.memory_bank) this.agent.memory_bank.loadJson(data.places);
+            if (data.subgoal && this.agent.decider) this.agent.decider.loadJson(data.subgoal);
             console.log('Loaded memory:', this.memory);
             return data;
         } catch (error) {
