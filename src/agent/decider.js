@@ -120,7 +120,11 @@ export class Decider {
         const fits = answers.any_fits?.noul ?? 0;
         const next = answers.next;
         const prob = next?.probabilities?.[next?.choice] ?? 0;
-        const needed = fits >= 0.7 ? this.min_probability : this.uncertain_probability;
+        let needed = fits >= 0.7 ? this.min_probability : this.uncertain_probability;
+        // every option is a step of the same recipe plan (no survival trade-off): any of them makes
+        // progress, so a split vote isn't risky (seen in game: collect log 0.6 vs craft stick -> needless LLM call)
+        const all_plan_steps = Object.values(options).every(o => o.step);
+        if (all_plan_steps && fits >= 0.3) needed = Math.min(needed, 0.5);
         if (fits < 0.3 || !next || !options[next.choice] || prob < needed) {
             console.log(`[jev] abstain (any_fits ${fits}, ${next?.choice} p ${prob}) -> LLM`);
             if (this.subgoal) {

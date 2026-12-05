@@ -450,10 +450,11 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
     const unsafeBlocks = ['obsidian'];
 
     for (let i=0; i<num; i++) {
-        let blocks = world.getNearestBlocksWhere(bot, block => {
-            if (!blocktypes.includes(block.name)) {
-                return false;
-            }
+        // findBlocks' matching() only gets block *state* (no position in newer mineflayer), so match by name
+        // there and run the position-based checks on the real blocks afterwards (nearest first)
+        const candidates = world.getNearestBlocksWhere(bot, block => blocktypes.includes(block.name), 64, 64);
+        let blocks = candidates.filter(block => {
+            if (!block?.position) return false;
             if (exclude) {
                 for (let position of exclude) {
                     if (block.position.x === position.x && block.position.y === position.y && block.position.z === position.z) {
@@ -475,7 +476,7 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
                         if (name === 'water' || name === 'lava' || name === 'bubble_column') return false;
                     }
             return movements.safeToBreak(block);
-        }, 64, 1);
+        }).slice(0, 1);
 
         if (blocks.length === 0) {
             if (collected === 0)
