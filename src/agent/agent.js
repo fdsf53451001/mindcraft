@@ -9,6 +9,7 @@ import { ActionManager } from './action_manager.js';
 import { NPCContoller } from './npc/controller.js';
 import { MemoryBank } from './memory_bank.js';
 import { SelfPrompter } from './self_prompter.js';
+import { Decider } from './decider.js';
 import convoManager from './conversation.js';
 import { handleTranslation, handleEnglishTranslation } from '../utils/translator.js';
 import { addBrowserViewer } from './vision/browser_viewer.js';
@@ -44,6 +45,15 @@ export class Agent {
         this.npc = new NPCContoller(this);
         this.memory_bank = new MemoryBank();
         this.self_prompter = new SelfPrompter(this);
+        this.decider = null;
+        if (settings.profile.decision_model?.url && settings.profile.decision_model?.model) {
+            try {
+                this.decider = new Decider(this, settings.profile.decision_model);
+                console.log('Decision model enabled:', settings.profile.decision_model.model);
+            } catch (e) {
+                console.warn('Decision model disabled:', e.message);
+            }
+        }
         convoManager.initAgent(this);
         await this.prompter.initExamples();
 
@@ -317,7 +327,10 @@ export class Agent {
         for (let i=0; i<max_responses; i++) {
             if (checkInterrupt()) break;
             let history = this.history.getHistory();
-            let res = await this.prompter.promptConvo(history);
+            // System One first: Jev may pick a concrete command, skipping the LLM call
+            let decision = this.decider ? await this.decider.decide(history, source) : null;
+            const by_jev = !!decision?.command;
+            let res = by_jev ? decision.command : await this.prompter.promptConvo(history, decision?.tier);
 
             console.log(`${this.name} full response to ${source}: ""${res}""`);
 
@@ -365,7 +378,13 @@ export class Agent {
                 used_command = true;
 
                 if (execute_res) {
-                    this.history.add('system', execute_res + this._failureHint(command_name, res, execute_res));
+                    const hint = this._failureHint(command_name, res, execute_res);
+                    if (by_jev) this.decider.reportResult((this._failStreak || 0) > 0);
+                    this.history.add('system', execute_res + hint);
+                }
+                else if (by_jev) {
+                    this.decider.reportResult(false);
+                    break;
                 }
                 else
                     break;

@@ -233,7 +233,7 @@ export class Prompter {
         this.last_prompt_time = Date.now();
     }
 
-    async promptConvo(messages) {
+    async promptConvo(messages, tier_hint=null) {
         this.most_recent_msg_time = Date.now();
         let current_msg_time = this.most_recent_msg_time;
 
@@ -249,7 +249,7 @@ export class Prompter {
 
             try {
                 // escalate to the smart model on retries too: a failed fast attempt shouldn't retry fast
-                const tier = i > 0 ? 'smart' : this.pickConvoModel(messages);
+                const tier = i > 0 ? 'smart' : this.pickConvoModel(messages, tier_hint);
                 this.model_usage[tier]++;
                 const model = tier === 'fast' ? this.fast_model : this.chat_model;
                 console.log(`[model] ${tier} (fast=${this.model_usage.fast}, smart=${this.model_usage.smart})`);
@@ -289,7 +289,7 @@ export class Prompter {
     }
 
     // 'fast' for routine steps, 'smart' when the decision matters
-    pickConvoModel(messages) {
+    pickConvoModel(messages, tier_hint=null) {
         if (!this.fast_model) return 'smart';
         const last = messages[messages.length - 1];
         if (!last) return 'smart';
@@ -298,7 +298,7 @@ export class Prompter {
         if ((this.agent._failStreak || 0) >= 2) return 'smart'; // stuck: needs real reasoning
         if (/\[WARNING\]|You died|was interrupted by|Agent process restarted|Code execution timed out/.test(text))
             return 'smart';
-        return 'fast';
+        return tier_hint || 'fast'; // hard rules above win; otherwise trust the decision model's judgement
     }
 
     async promptCoding(messages) {
