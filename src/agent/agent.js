@@ -74,10 +74,15 @@ export class Agent {
 
         console.log(this.name, 'logging into minecraft...');
         this.bot = initBot(this.name);
-        // remembered beds/chests/tables/furnaces/named places are player builds: never break near them
-        this.bot.protectedZones = () => Object.entries(this.memory_bank.getJson())
-            .filter(([name]) => name !== 'last_death_position')
-            .map(([, pos]) => pos);
+        // remembered beds/chests/tables/furnaces/named places are player builds: never break near them.
+        // settings.protected_areas ([[x, y, z, radius], ...], e.g. in settings.local.json) adds builds
+        // that have no bed/chest to anchor them, like farms.
+        this.bot.protectedZones = () => [
+            ...Object.entries(this.memory_bank.getJson())
+                .filter(([name]) => name !== 'last_death_position')
+                .map(([, pos]) => pos),
+            ...(settings.protected_areas || []),
+        ];
 
         // Connection Handler
         const onDisconnect = (event, reason) => {

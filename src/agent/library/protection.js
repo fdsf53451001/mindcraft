@@ -9,13 +9,15 @@ import pf from 'mineflayer-pathfinder';
 
 export const PROTECT_RADIUS = 10;
 
-// bot.protectedZones() is installed by the agent and returns [[x, y, z], ...]
+// bot.protectedZones() is installed by the agent and returns [[x, y, z], [x, y, z, radius], ...]
+// (remembered places use PROTECT_RADIUS; settings.protected_areas entries can give their own radius)
 export function isProtected(bot, pos) {
     if (!bot?.protectedZones || !pos) return false;
     for (const p of bot.protectedZones()) {
-        if (!Array.isArray(p)) continue;
+        if (!Array.isArray(p) || p.length < 3) continue;
+        const r = p[3] ?? PROTECT_RADIUS;
         const dx = p[0] - pos.x, dy = p[1] - pos.y, dz = p[2] - pos.z;
-        if (dx * dx + dy * dy + dz * dz <= PROTECT_RADIUS * PROTECT_RADIUS) return true;
+        if (dx * dx + dy * dy + dz * dz <= r * r) return true;
     }
     return false;
 }
