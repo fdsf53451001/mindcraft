@@ -89,7 +89,10 @@ export class Coder {
                 await executionModule.main(this.agent.bot);
 
                 const code_output = this.agent.actions.getBotOutputSummary();
-                const summary = "Agent wrote this code: \n```" + this._sanitizeCode(code) + "```\nCode Output:\n" + code_output;
+                // long code blocks crowd earlier turns out of the context window; the output is what matters next turn
+                let shown = this._sanitizeCode(code);
+                if (shown.length > 400) shown = shown.slice(0, 400) + `\n// ...(${shown.length - 400} more chars omitted)`;
+                const summary = "Agent wrote this code: \n```" + shown + "```\nCode Output:\n" + code_output;
                 return summary;
             } catch (e) {
                 if (this.agent.bot.interrupt_code)

@@ -18,6 +18,11 @@ async function say(agent, message) {
 // update: the function that is called every tick (if on is true)
 // when a mode is active, it will trigger an action to be performed but won't wait for it to return output
 
+function isNight(bot) {
+    const t = bot.time.timeOfDay;
+    return t >= 12542 && t < 23460;
+}
+
 // the order of this list matters! first modes will be prioritized
 // while update functions are async, they should *not* be awaited longer than ~100ms as it will block the update loop
 // to perform longer actions, use the execute function which won't block the update loop
@@ -79,6 +84,12 @@ const modes_list = [
             else if (Date.now() - bot.lastDamageTime < 3000 && (bot.health < 5 || bot.lastDamageTaken >= bot.health)) {
                 say(agent, 'I\'m dying!');
                 execute(this, agent, async () => {
+                    // running away does not help against phantoms/flying mobs at night: sleeping ends the night
+                    if (isNight(bot) && world.getNearestBlocksWhere(bot, b => b.name.includes('bed'), 32, 1).length > 0) {
+                        try {
+                            if (await skills.goToBed(bot)) return;
+                        } catch (e) { /* bed blocked or monsters nearby, fall through */ }
+                    }
                     await skills.moveAway(bot, 20);
                 });
             }
@@ -162,6 +173,20 @@ const modes_list = [
         update: async function (agent) {
             const enemy = world.getNearestEntityWhere(agent.bot, entity => mc.isHostile(entity), 8);
             if (enemy && await world.isClearPath(agent.bot, enemy)) {
+                // at low health, don't trade hits: retreat (or sleep at night) unless the enemy is already in our face
+                const bot = agent.bot;
+                if (bot.health <= 6 && enemy.position.distanceTo(bot.entity.position) > 3) {
+                    say(agent, `Too hurt to fight ${enemy.name}, retreating!`);
+                    execute(this, agent, async () => {
+                        if (isNight(bot) && world.getNearestBlocksWhere(bot, b => b.name.includes('bed'), 32, 1).length > 0) {
+                            try {
+                                if (await skills.goToBed(bot)) return;
+                            } catch (e) { /* fall through */ }
+                        }
+                        await skills.avoidEnemies(bot, 24);
+                    });
+                    return;
+                }
                 say(agent, `Fighting ${enemy.name}!`);
                 execute(this, agent, async () => {
                     await skills.defendSelf(agent.bot, 8);

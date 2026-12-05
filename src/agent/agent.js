@@ -364,8 +364,9 @@ export class Agent {
                 console.log('Agent executed:', command_name, 'and got:', execute_res);
                 used_command = true;
 
-                if (execute_res)
-                    this.history.add('system', execute_res);
+                if (execute_res) {
+                    this.history.add('system', execute_res + this._failureHint(command_name, res, execute_res));
+                }
                 else
                     break;
             }
@@ -379,6 +380,24 @@ export class Agent {
         }
 
         return used_command;
+    }
+
+    // Tracks repeated failures and tells the model to switch approach instead of retrying the same thing.
+    _failureHint(command_name, command_text, result) {
+        const failed = /not found|cannot|can't|failed|error|do not have|don't have|unable|could not|couldn't|no .* nearby|timed out|stopped before/i.test(result);
+        if (!failed) {
+            this._failStreak = 0;
+            this._failedCommands = [];
+            return '';
+        }
+        this._failStreak = (this._failStreak || 0) + 1;
+        this._failedCommands = [...(this._failedCommands || []), command_text.trim()].slice(-5);
+        const sameCount = this._failedCommands.filter(c => c === command_text.trim()).length;
+        if (sameCount >= 2)
+            return `\n[WARNING] ${command_name} has failed ${sameCount} times with the same arguments. Do NOT repeat it. Read the error, check NEARBY_BLOCKS/inventory, and use a different approach (get the missing tool/material first, go around, or ask the player).`;
+        if (this._failStreak >= 3)
+            return `\n[WARNING] ${this._failStreak} actions in a row have failed (${this._failedCommands.join(' ; ')}). Stop and rethink: what is the root cause? Fix that first.`;
+        return '';
     }
 
     async routeResponse(to_player, message) {

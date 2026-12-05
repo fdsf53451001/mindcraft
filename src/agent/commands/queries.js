@@ -44,12 +44,21 @@ export const queryList = [
             } else {
                 res += '\n- Time: Night';
             }
+            if (bot.time.timeOfDay >= 12542 && bot.time.timeOfDay < 23460)
+                res += ' (can sleep now; hostile mobs and phantoms spawn, consider !goToBed)';
+
+            // tool tier decides what can be mined; the model often forgets it has no pickaxe
+            const tiers = ['netherite', 'diamond', 'iron', 'stone', 'golden', 'wooden'];
+            const items = bot.inventory.items().map(i => i.name);
+            const best = (tool) => tiers.find(t => items.includes(`${t}_${tool}`)) || 'none';
+            res += `\n- Best pickaxe: ${best('pickaxe')}, best axe: ${best('axe')}, best sword: ${best('sword')}`;
+            if (best('pickaxe') === 'none') res += ' (cannot mine stone or ores without a pickaxe)';
 
             // get the bot's current action
             let action = agent.actions.currentActionLabel;
             if (agent.isIdle())
                 action = 'Idle';
-            res += `\- Current Action: ${action}`;
+            res += `\n- Current Action: ${action}`;
 
 
             let players = world.getNearbyPlayerNames(bot);
@@ -106,25 +115,46 @@ export const queryList = [
         perform: function (agent) {
             let bot = agent.bot;
             let res = 'NEARBY_BLOCKS';
-            let blocks = world.getNearestBlocks(bot);
-            let block_details = new Set();
-            
+            let blocks = world.getNearestBlocks(bot); // sorted nearest first
+            // group by type: count + nearest position, so the model knows where things are, not just that they exist
+            let block_details = new Map();
             for (let block of blocks) {
                 let details = block.name;
                 if (block.name === 'water' || block.name === 'lava') {
                     details += block.metadata === 0 ? ' (source)' : ' (flowing)';
                 }
-                block_details.add(details);
+                const entry = block_details.get(details);
+                if (entry) entry.count++;
+                else block_details.set(details, { count: 1, pos: block.position });
             }
-            for (let details of block_details) {
-                res += `\n- ${details}`;
+            for (let [details, { count, pos }] of block_details) {
+                res += `\n- ${details} x${count}, nearest at (${pos.x}, ${pos.y}, ${pos.z})`;
             }
             if (block_details.size === 0) {
                 res += ': none';
-            } 
+            }
             else {
                 res += '\n- ' + world.getSurroundingBlocks(bot).join('\n- ');
                 res += `\n- First Solid Block Above Head: ${world.getFirstBlockAboveHead(bot, null, 32)}`;
+                // walls at leg/head height in each direction: tells the model if it is boxed in
+                const passable = (b) => !b || b.boundingBox === 'empty';
+                const dirs = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] };
+                let open = [];
+                let walls = [];
+                for (const [dir, [dx, dz]] of Object.entries(dirs)) {
+                    const legs = bot.blockAt(bot.entity.position.offset(dx, 0, dz));
+                    const head = bot.blockAt(bot.entity.position.offset(dx, 1, dz));
+                    if (passable(legs) && passable(head)) open.push(dir);
+                    else walls.push(`${dir}: ${passable(legs) ? head.name : legs.name}`);
+                }
+                res += `\n- Open directions: ${open.length ? open.join(', ') : 'NONE (enclosed, must dig or pillar up)'}`;
+                if (walls.length) res += `\n- Walls: ${walls.join(', ')}`;
+                let skyOpen = true;
+                for (let i = 2; i < 64; i++) {
+                    const b = bot.blockAt(bot.entity.position.offset(0, i, 0));
+                    if (b && b.boundingBox !== 'empty') { skyOpen = false; break; }
+                }
+                res += `\n- Sky visible above: ${skyOpen ? 'yes' : 'no (underground or under a roof)'}`;
             }
             return pad(res);
         }
