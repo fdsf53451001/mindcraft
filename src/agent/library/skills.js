@@ -2,6 +2,8 @@ import * as mc from "../../utils/mcdata.js";
 import * as world from "./world.js";
 import pf from 'mineflayer-pathfinder';
 import Vec3 from 'vec3';
+import { installProtection, isNaturalLog } from './protection.js';
+installProtection(); // no breaking blocks near remembered beds/chests/bases (see protection.js)
 import settings from "../../../settings.js";
 
 const blockPlaceDelay = settings.block_place_delay == null ? 0 : settings.block_place_delay;
@@ -467,6 +469,7 @@ export async function collectBlock(bot, blockType, num=1, exclude=null) {
                 return block.metadata === 0;
             }
             if (unsafeBlocks.includes(block.name)) return true;
+            if (!isNaturalLog(bot, block)) return false; // a log without leaves nearby is part of a build
             // safeToBreak only looks above and to the sides; skip anything with liquid anywhere in
             // the surrounding 3x3x3, so digging can't open a path for water to flood the bot's hole
             for (let dx = -1; dx <= 1; dx++)
