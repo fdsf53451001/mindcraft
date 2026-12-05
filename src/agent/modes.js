@@ -3,6 +3,7 @@ import * as world from './library/world.js';
 import * as mc from '../utils/mcdata.js';
 import settings from './settings.js'
 import convoManager from './conversation.js';
+import { Vec3 } from 'vec3';
 
 async function say(agent, message) {
     agent.bot.modes.behavior_log += message + '\n';
@@ -325,6 +326,42 @@ const modes_list = [
         on: false,
         active: false,
         update: function (agent) { /* do nothing */ }
+    },
+    {
+        name: 'place_tracking',
+        description: 'Automatically remember nearby beds, chests, crafting tables and furnaces. Never interrupts.',
+        interrupts: ['all'], // runs during any action, but never calls execute so never interrupts
+        on: true,
+        active: false,
+        last_scan: 0,
+        types: [['bed', n => n.endsWith('_bed')], ['chest', n => n === 'chest' || n === 'barrel'],
+                ['crafting_table', n => n === 'crafting_table'], ['furnace', n => n === 'furnace']],
+        update: function (agent) {
+            if (Date.now() - this.last_scan < 15000) return; // findBlocks is not free; every 15s is plenty
+            this.last_scan = Date.now();
+            const bot = agent.bot;
+            const bank = agent.memory_bank;
+            const places = bank.getJson();
+            for (const [type, test] of this.types) {
+                // forget remembered spots that are loaded, nearby, and no longer contain the block
+                for (const [name, p] of Object.entries(places)) {
+                    if (!name.startsWith(type + '_') || !Array.isArray(p)) continue;
+                    const b = bot.blockAt(new Vec3(p[0], p[1], p[2]));
+                    if (b && bot.entity.position.distanceTo(b.position) < 16 && !test(b.name)) delete places[name];
+                }
+                const found = bot.findBlocks({ matching: b => b && test(b.name), maxDistance: 16, count: 4 });
+                for (const pos of found) {
+                    const known = Object.entries(places).some(([name, p]) =>
+                        name.startsWith(type + '_') && Math.abs(p[0] - pos.x) <= 1 && Math.abs(p[1] - pos.y) <= 1 && Math.abs(p[2] - pos.z) <= 1);
+                    if (known) continue; // beds are 2 blocks, ignore the other half
+                    const count = Object.keys(places).filter(n => n.startsWith(type + '_')).length;
+                    if (count >= 5) break;
+                    let i = 1;
+                    while (places[`${type}_${i}`]) i++;
+                    bank.rememberPlace(`${type}_${i}`, pos.x, pos.y, pos.z);
+                }
+            }
+        }
     }
 ];
 

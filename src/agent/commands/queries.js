@@ -1,4 +1,5 @@
 import * as world from '../library/world.js';
+import * as perception from '../library/perception.js';
 import * as mc from '../../utils/mcdata.js';
 import { getCommandDocs } from './index.js';
 import convoManager from '../conversation.js';
@@ -59,6 +60,11 @@ export const queryList = [
             if (agent.isIdle())
                 action = 'Idle';
             res += `\n- Current Action: ${action}`;
+
+            // remembered places (auto-tracked beds/chests/... plus ones the model saved), so it can !goToRememberedPlace
+            const places = Object.entries(agent.memory_bank?.getJson() || {}).slice(0, 15);
+            if (places.length > 0)
+                res += '\n- Saved places (use !goToRememberedPlace): ' + places.map(([n, p]) => `${n}(${p.join(',')})`).join(', ');
 
 
             let players = world.getNearbyPlayerNames(bot);
@@ -155,6 +161,12 @@ export const queryList = [
                     if (b && b.boundingBox !== 'empty') { skyOpen = false; break; }
                 }
                 res += `\n- Sky visible above: ${skyOpen ? 'yes' : 'no (underground or under a roof)'}`;
+            }
+            try {
+                res += '\n' + perception.getTopDownMap(bot, 5);
+                res += '\n' + perception.formatKeyResources(bot, perception.getKeyResources(bot, 32));
+            } catch (e) {
+                console.warn('perception failed:', e);
             }
             return pad(res);
         }

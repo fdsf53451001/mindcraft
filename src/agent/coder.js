@@ -1,4 +1,4 @@
-import { writeFile, readFile, mkdirSync } from 'fs';
+import { writeFile, readFile, mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { makeCompartment, lockdown } from './library/lockdown.js';
@@ -26,6 +26,34 @@ export class Coder {
             this.code_lint_template = data;
         });
         mkdirSync('.' + this.fp, { recursive: true });
+        this.learned_fp = `./bots/${agent.name}/learned_code.json`;
+    }
+
+    // Code that ran without errors and whose output doesn't look like a failure is saved as a coding example,
+    // so next time a similar task gets a working example instead of being written from scratch.
+    async _learnFromSuccess(history, code, output) {
+        try {
+            if (/error|fail|cannot|can't|not found|unable|could not|don't have|do not have|timed out/i.test(output || ''))
+                return;
+            const task = history.slice().reverse()
+                .map(m => String(m.content).match(/!newAction\(\s*["'`]([\s\S]*?)["'`]\s*\)/)?.[1])
+                .find(Boolean);
+            if (!task || code.length > 2500) return; // huge one-off scripts make bad examples
+            const example = [
+                { role: 'user', content: `task: ${task}` },
+                { role: 'assistant', content: '```' + this._sanitizeCode(code).trim() + '\n```' },
+                { role: 'system', content: String(output).slice(0, 300) },
+            ];
+            let learned = existsSync(this.learned_fp) ? JSON.parse(readFileSync(this.learned_fp, 'utf8')) : [];
+            learned = learned.filter(ex => ex[0].content !== example[0].content); // newest version of a task wins
+            learned.push(example);
+            learned = learned.slice(-40);
+            writeFileSync(this.learned_fp, JSON.stringify(learned, null, 2));
+            await this.agent.prompter.coding_examples?.add(example);
+            console.log('Learned coding example for task:', task);
+        } catch (e) {
+            console.warn('Failed to save learned code:', e);
+        }
     }
 
     async generateCode(agent_history) {
@@ -93,6 +121,7 @@ export class Coder {
                 let shown = this._sanitizeCode(code);
                 if (shown.length > 400) shown = shown.slice(0, 400) + `\n// ...(${shown.length - 400} more chars omitted)`;
                 const summary = "Agent wrote this code: \n```" + shown + "```\nCode Output:\n" + code_output;
+                await this._learnFromSuccess(agent_history.getHistory(), code, code_output);
                 return summary;
             } catch (e) {
                 if (this.agent.bot.interrupt_code)

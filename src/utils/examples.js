@@ -43,6 +43,19 @@ export class Examples {
         }
     }
 
+    // add an example at runtime (e.g. code that worked), embedding it if an embedding model is available
+    async add(example) {
+        this.examples.push(example);
+        if (!this.model) return;
+        try {
+            const turn_text = this.turnsToText(example);
+            this.embeddings[turn_text] = await this.model.embed(turn_text);
+        } catch (err) {
+            console.warn('Error embedding new example, using word-overlap instead.');
+            this.model = null;
+        }
+    }
+
     async getRelevant(turns) {
         if (this.select_num === 0)
             return [];

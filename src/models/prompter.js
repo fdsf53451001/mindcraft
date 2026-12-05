@@ -1,4 +1,4 @@
-import { readFileSync, mkdirSync, writeFileSync} from 'fs';
+import { readFileSync, mkdirSync, writeFileSync, existsSync } from 'fs';
 import { Examples } from '../utils/examples.js';
 import { getCommandDocs } from '../agent/commands/index.js';
 import { SkillLibrary } from "../agent/library/skill_library.js";
@@ -59,6 +59,14 @@ export class Prompter {
         let chat_model_profile = selectAPI(this.profile.model);
         this.chat_model = createModel(chat_model_profile);
 
+        // optional cheap/fast model for routine turns; the main `model` is only used when a decision is hard
+        // (new player instruction, repeated failures, death/interruption). See pickConvoModel().
+        this.fast_model = null;
+        if (this.profile.fast_model) {
+            this.fast_model = createModel(selectAPI(this.profile.fast_model));
+        }
+        this.model_usage = { fast: 0, smart: 0 };
+
         if (this.profile.code_model) {
             let code_model_profile = selectAPI(this.profile.code_model);
             this.code_model = createModel(code_model_profile);
@@ -109,6 +117,20 @@ export class Prompter {
         return this.profile.modes;
     }
 
+    // coding examples the bot learned from its own successful newAction code (see Coder._learnFromSuccess)
+    _loadLearnedCode() {
+        try {
+            const fp = `./bots/${this.profile.name}/learned_code.json`;
+            if (!existsSync(fp)) return [];
+            const learned = JSON.parse(readFileSync(fp, 'utf8'));
+            console.log(`Loaded ${learned.length} learned coding examples.`);
+            return Array.isArray(learned) ? learned : [];
+        } catch (e) {
+            console.warn('Failed to load learned code examples:', e);
+            return [];
+        }
+    }
+
     async initExamples() {
         try {
             this.convo_examples = new Examples(this.embedding_model, settings.num_examples);
@@ -117,7 +139,7 @@ export class Prompter {
             // Wait for both examples to load before proceeding
             await Promise.all([
                 this.convo_examples.load(this.profile.conversation_examples),
-                this.coding_examples.load(this.profile.coding_examples),
+                this.coding_examples.load([...this.profile.coding_examples, ...this._loadLearnedCode()]),
                 this.skill_libary.initSkillLibrary()
             ]).catch(error => {
                 // Preserve error details
@@ -226,7 +248,12 @@ export class Prompter {
             let generation;
 
             try {
-                generation = await this.chat_model.sendRequest(messages, prompt);
+                // escalate to the smart model on retries too: a failed fast attempt shouldn't retry fast
+                const tier = i > 0 ? 'smart' : this.pickConvoModel(messages);
+                this.model_usage[tier]++;
+                const model = tier === 'fast' ? this.fast_model : this.chat_model;
+                console.log(`[model] ${tier} (fast=${this.model_usage.fast}, smart=${this.model_usage.smart})`);
+                generation = await model.sendRequest(messages, prompt);
                 if (typeof generation !== 'string') {
                     console.error('Error: Generated response is not a string', generation);
                     throw new Error('Generated response is not a string');
@@ -261,6 +288,19 @@ export class Prompter {
         return '';
     }
 
+    // 'fast' for routine steps, 'smart' when the decision matters
+    pickConvoModel(messages) {
+        if (!this.fast_model) return 'smart';
+        const last = messages[messages.length - 1];
+        if (!last) return 'smart';
+        const text = String(last.content || '');
+        if (last.role === 'user') return 'smart'; // a player just said something: new instruction / planning
+        if ((this.agent._failStreak || 0) >= 2) return 'smart'; // stuck: needs real reasoning
+        if (/\[WARNING\]|You died|was interrupted by|Agent process restarted|Code execution timed out/.test(text))
+            return 'smart';
+        return 'fast';
+    }
+
     async promptCoding(messages) {
         if (this.awaiting_coding) {
             console.warn('Already awaiting coding response, returning no response.');
@@ -281,7 +321,7 @@ export class Prompter {
         await this.checkCooldown();
         let prompt = this.profile.saving_memory;
         prompt = await this.replaceStrings(prompt, null, null, to_summarize);
-        let resp = await this.chat_model.sendRequest([], prompt);
+        let resp = await (this.fast_model || this.chat_model).sendRequest([], prompt); // summarizing is easy work
         await this._saveLog(prompt, to_summarize, resp, 'memSaving');
         if (resp?.includes('</think>')) {
             const [_, afterThink] = resp.split('</think>')
