@@ -1349,9 +1349,17 @@ export async function followPlayer(bot, username, distance=4) {
      * @example
      * await skills.followPlayer(bot, "player");
      **/
-    let player = bot.players[username].entity
-    if (!player)
+    // the player's entity only exists while they are within view range; it used to return false
+    // silently here, and the resume mechanism re-ran it on every idle tick without ever moving
+    let player = bot.players[username]?.entity;
+    for (let waited = 0; !player && waited < 15000 && !bot.interrupt_code; waited += 1000) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        player = bot.players[username]?.entity;
+    }
+    if (!player) {
+        log(bot, `Cannot see ${username}: they are ${bot.players[username] ? 'too far away (out of view range)' : 'not online'}. Ask them to come closer or to give coordinates.`);
         return false;
+    }
 
     const move = new pf.Movements(bot);
     move.digCost = 10;

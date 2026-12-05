@@ -33,7 +33,7 @@ export class Coder {
     // so next time a similar task gets a working example instead of being written from scratch.
     async _learnFromSuccess(history, code, output) {
         try {
-            if (/error|fail|cannot|can't|not found|unable|could not|don't have|do not have|timed out/i.test(output || ''))
+            if (/error|fail|cannot|can't|not found|unable|could not|couldn't|don't have|do not have|timed out|not within|too far|out of range|please come|no [a-z_]+ (nearby|found)/i.test(output || ''))
                 return;
             const task = history.slice().reverse()
                 .map(m => String(m.content).match(/!newAction\(\s*["'`]([\s\S]*?)["'`]\s*\)/)?.[1])
